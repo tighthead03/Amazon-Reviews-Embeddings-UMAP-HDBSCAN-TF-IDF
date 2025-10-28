@@ -1,0 +1,304 @@
+# ============================================================================
+# 1. INSTALL LIBRARIES & IMPORTS
+# ============================================================================
+!pip install -q pandas==2.2.2 google-generativeai google-cloud-bigquery sentence-transformers umap-learn hdbscan scikit-learn matplotlib seaborn
+
+import pandas as pd
+import numpy as np
+import itertools
+import google.generativeai as genai
+from google.colab import auth
+from google.colab import userdata
+from google.cloud import bigquery
+from sentence_transformers import SentenceTransformer
+import umap
+import hdbscan
+from sklearn.feature_extraction.text import TfidfVectorizer
+import matplotlib.pyplot as plt
+import seaborn as sns
+import warnings
+
+warnings.filterwarnings('ignore')
+plt.style.use('seaborn-v0_8-darkgrid')
+sns.set_palette("husl")
+
+
+# ============================================================================
+# 2. AUTHENTICATION & CONFIGURATION
+# ============================================================================
+# --- Authenticate for BigQuery ---
+print("Authenticating user for Google Cloud access...")
+auth.authenticate_user()
+print("Authentication successful.")
+
+# --- Configure Gemini API ---
+try:
+    api_key = userdata.get('GEMINI_API_KEY')
+    if not api_key:
+        raise ValueError("API key not found in Colab Secrets. Please verify the secret name and that 'Notebook access' is enabled.")
+    genai.configure(api_key=api_key)
+    print("Gemini API configured successfully.")
+except Exception as e:
+    print(f"Error configuring Gemini API: {e}")
+
+# --- Central Configuration ---
+CONFIG = {
+    "gcp_project_id": "mypythonproject-473222",
+    "bq_table_name": "`mypythonproject-473222.amazon_reviews.reviews_raw`",
+    "bq_dataset_id": "amazon_reviews",
+    "bq_categorized_table_id": "reviews_categorized_tuned",
+    "text_column": "comments",
+    "sample_size": 100000, # Use a smaller sample for fast tuning, then increase for final run
+    "embedding_model": "all-MiniLM-L6-v2",
+    "umap_params": {"n_neighbors": 15, "n_components": 5, "min_dist": 0.0, "metric": "cosine", "random_state": 42},
+    "hdbscan_params": {"min_cluster_size": 20, "min_samples": 5, "metric": "euclidean", "cluster_selection_method": "eom"},
+    "tfidf_params": {"stop_words": "english", "ngram_range": (1, 2), "max_df": 0.85, "min_df": 3}
+}
+
+
+# ============================================================================
+# 3. DATA & MODELING FUNCTIONS
+# ============================================================================
+def load_data_from_bigquery(project_id, table_name, text_column, sample_size):
+    """Load and sample reviews from BigQuery."""
+    client = bigquery.Client(project=project_id)
+    query = f"""
+    SELECT id, heading, {text_column}
+    FROM {table_name} TABLESAMPLE SYSTEM ({min(100, (sample_size / 1000000) * 100)} PERCENT)
+    WHERE {text_column} IS NOT NULL
+    LIMIT {sample_size}
+    """
+    print("\nExecuting BigQuery query...")
+    df = client.query(query).to_dataframe()
+    print(f"Loaded {len(df)} reviews from BigQuery.")
+    return df
+
+def generate_embeddings(texts, model_name):
+    """Generate embeddings for text using Sentence Transformers."""
+    print(f"\nLoading embedding model: {model_name}")
+    model = SentenceTransformer(model_name)
+    print("Generating embeddings...")
+    embeddings = model.encode(texts, show_progress_bar=True, batch_size=64)
+    return embeddings
+
+def apply_umap(embeddings, umap_params):
+    """Apply UMAP for dimensionality reduction."""
+    print(f"\nApplying UMAP with params: {umap_params}")
+    reducer = umap.UMAP(**umap_params)
+    return reducer.fit_transform(embeddings)
+
+def apply_hdbscan(reduced_embeddings, hdbscan_params):
+    """Apply HDBSCAN for clustering."""
+    print(f"\nApplying HDBSCAN with params: {hdbscan_params}")
+    clusterer = hdbscan.HDBSCAN(**hdbscan_params)
+    cluster_labels = clusterer.fit_predict(reduced_embeddings)
+    n_clusters = len(set(cluster_labels)) - (1 if -1 in cluster_labels else 0)
+    print(f"Found {n_clusters} clusters.")
+    return cluster_labels, clusterer
+
+def extract_topics_tfidf(df, text_column, cluster_labels, top_n_words=10, tfidf_params={}):
+    """Extract top topics from each cluster using class-based TF-IDF."""
+    print("\nExtracting keywords for each topic...")
+    df['cluster'] = cluster_labels
+    topics = {}
+    for cluster_id in sorted(set(cluster_labels)):
+        if cluster_id == -1: continue
+        cluster_docs = df[df['cluster'] == cluster_id][text_column].tolist()
+        if len(cluster_docs) < tfidf_params.get('min_df', 2): continue
+        try:
+            vectorizer = TfidfVectorizer(**tfidf_params)
+            tfidf_matrix = vectorizer.fit_transform(cluster_docs)
+            feature_names = vectorizer.get_feature_names_out()
+            tfidf_scores = np.asarray(tfidf_matrix.sum(axis=0)).ravel()
+            top_indices = tfidf_scores.argsort()[-top_n_words:][::-1]
+            top_words = [feature_names[i] for i in top_indices]
+            topics[cluster_id] = {'size': len(cluster_docs), 'top_words': top_words}
+        except Exception as e:
+            print(f"Could not extract topics for cluster {cluster_id}: {e}")
+    return topics
+
+
+# ============================================================================
+# 4. HYPERPARAMETER OPTIMIZATION FUNCTION
+# ============================================================================
+def optimize_clustering_parameters(embeddings, umap_param_grid, hdbscan_param_grid):
+    """Performs a grid search to find the best UMAP and HDBSCAN parameters."""
+    print("\n" + "="*80)
+    print("STARTING HYPERPARAMETER OPTIMIZATION")
+    print("="*80 + "\n")
+    results = []
+    param_combinations = list(itertools.product(
+        umap_param_grid['n_neighbors'], umap_param_grid['n_components'],
+        hdbscan_param_grid['min_cluster_size'], hdbscan_param_grid['min_samples']
+    ))
+    total_combinations = len(param_combinations)
+    print(f"Testing {total_combinations} parameter combinations...")
+
+    for i, (n_neighbors, n_components, min_cluster_size, min_samples) in enumerate(param_combinations):
+        print(f"\n--- Combo {i+1}/{total_combinations}: UMAP(n_n={n_neighbors}, n_c={n_components}), HDBSCAN(min_s={min_cluster_size}) ---")
+        try:
+            reducer = umap.UMAP(n_neighbors=n_neighbors, n_components=n_components, min_dist=0.0, metric='cosine', random_state=42)
+            reduced_embeddings = reducer.fit_transform(embeddings)
+            
+            clusterer = hdbscan.HDBSCAN(
+                min_cluster_size=min_cluster_size,
+                min_samples=min_samples,
+                metric='euclidean',
+                cluster_selection_method='eom',
+                gen_min_span_tree=True # Required to calculate the DBCV score
+            )
+            cluster_labels = clusterer.fit_predict(reduced_embeddings)
+
+            if len(set(cluster_labels)) > 1:
+                dbcv_score = clusterer.relative_validity_
+                n_clusters = len(set(cluster_labels)) - (1 if -1 in cluster_labels else 0)
+                noise = np.sum(cluster_labels == -1) / len(cluster_labels)
+                print(f"Result: Found {n_clusters} clusters, Noise={noise:.1%}, DBCV Score={dbcv_score:.4f}")
+                results.append({'n_neighbors': n_neighbors, 'n_components': n_components, 'min_cluster_size': min_cluster_size, 'min_samples': min_samples, 'dbcv_score': dbcv_score, 'n_clusters': n_clusters, 'noise_percentage': noise})
+            else:
+                print("Result: Only one or no clusters found. Skipping.")
+        except Exception as e:
+            print(f"Combination failed: {e}")
+
+    if not results:
+        print("Optimization failed to produce any valid results.")
+        return None
+
+    results_df = pd.DataFrame(results)
+    best_params_row = results_df.loc[results_df['dbcv_score'].idxmax()]
+    print("\n" + "="*80)
+    print("OPTIMIZATION COMPLETE: BEST PARAMETERS FOUND")
+    print("="*80 + "\n")
+    print(best_params_row)
+    return best_params_row.to_dict()
+
+
+# ============================================================================
+# 5. GEMINI LABELING FUNCTION
+# ============================================================================
+def clean_gemini_response(response_text):
+    return response_text.replace("*", "").replace("`", "").strip()
+
+def get_label_for_topic(model, keywords):
+    prompt = f"You are a data analyst. Create a short, 2-4 word descriptive category label in Title Case for a topic with these keywords: {', '.join(keywords)}. Respond with ONLY the category label."
+    try:
+        response = model.generate_content(prompt)
+        return clean_gemini_response(response.text)
+    except Exception as e:
+        print(f"Gemini API call failed for keywords '{keywords[:3]}...': {e}")
+        return "Labeling Failed"
+
+def generate_gemini_labels(topics):
+    print("\n" + "="*80)
+    print("AUTOMATICALLY GENERATING TOPIC LABELS WITH GEMINI")
+    print("="*80 + "\n")
+    model = genai.GenerativeModel('gemini-2.5-flash')
+    gemini_label_map = {}
+    for cluster_id, info in topics.items():
+        label = get_label_for_topic(model, info['top_words'])
+        gemini_label_map[cluster_id] = label
+        print(f"  Cluster {cluster_id} ({', '.join(info['top_words'][:3])}...) -> {label}")
+    return gemini_label_map
+
+
+# ============================================================================
+# 6. VISUALIZATION & SAVING FUNCTIONS
+# ============================================================================
+def visualize_clusters(embeddings, cluster_labels, gemini_labels, figsize=(16, 10)):
+    print("\n" + "="*80)
+    print("CREATING VISUALIZATIONS")
+    print("="*80 + "\n")
+
+    reducer_2d = umap.UMAP(n_neighbors=15, n_components=2, min_dist=0.0, metric='cosine', random_state=42)
+    embeddings_2d = reducer_2d.fit_transform(embeddings)
+
+    df_plot = pd.DataFrame(embeddings_2d, columns=['x', 'y'])
+    df_plot['cluster'] = cluster_labels
+    df_plot['label'] = df_plot['cluster'].map(gemini_labels).fillna('Noise')
+
+    fig, ax = plt.subplots(figsize=figsize)
+
+    noise = df_plot[df_plot['cluster'] == -1]
+    ax.scatter(noise['x'], noise['y'], c='lightgray', s=10, alpha=0.5)
+
+    clustered = df_plot[df_plot['cluster'] != -1]
+    sns.scatterplot(data=clustered, x='x', y='y', hue='label', ax=ax, s=50, alpha=0.8, palette='husl', legend=False)
+
+    for label in clustered['label'].unique():
+        centroid = clustered[clustered['label'] == label][['x', 'y']].mean()
+        ax.text(centroid['x'], centroid['y'], label, fontsize=10, fontweight='bold', ha='center',
+                bbox=dict(boxstyle='round,pad=0.4', fc='white', ec='none', alpha=0.7))
+
+    ax.set_title('Text Clustering - UMAP Visualization with Gemini Labels', fontsize=16, fontweight='bold')
+    plt.tight_layout()
+    plt.savefig('umap_clusters_visualization.png', dpi=300)
+    print("Visualization saved as 'umap_clusters_visualization.png'")
+    plt.show()
+
+def save_results_to_bigquery(df, project_id, dataset_id, table_id):
+    """Saves the DataFrame with categories to a BigQuery table."""
+    full_table_id = f"{project_id}.{dataset_id}.{table_id}"
+    print(f"\nSaving results to BigQuery table: {full_table_id}")
+    try:
+        client = bigquery.Client(project=project_id)
+        job_config = bigquery.LoadJobConfig(write_disposition="WRITE_TRUNCATE")
+        columns_to_save = ['id', 'heading', 'comments', 'cluster_id', 'category_label']
+        df_to_save = df[columns_to_save]
+        job = client.load_table_from_dataframe(df_to_save, full_table_id, job_config=job_config)
+        job.result()
+        print(f"Successfully saved {len(df_to_save)} rows to {full_table_id}")
+    except Exception as e:
+        print(f"Error saving results to BigQuery: {e}")
+
+
+# ============================================================================
+# 7. MAIN PIPELINE
+# ============================================================================
+def main():
+    """Run the full unsupervised topic modeling and automatic labeling pipeline."""
+    df = load_data_from_bigquery(
+        CONFIG["gcp_project_id"], CONFIG["bq_table_name"], CONFIG["text_column"],
+        CONFIG["sample_size"]
+    )
+
+    embeddings = generate_embeddings(df[CONFIG["text_column"]].tolist(), CONFIG["embedding_model"])
+
+    # --- Run Hyperparameter Tuning ---
+    umap_grid = {'n_neighbors': [15, 30, 50], 'n_components': [5, 15]}
+    hdbscan_grid = {'min_cluster_size': [20, 35, 50], 'min_samples': [5, 10]}
+    best_params = optimize_clustering_parameters(embeddings, umap_grid, hdbscan_grid)
+
+    if not best_params:
+        print("Halting execution as optimization did not yield results.")
+        return
+
+    # --- Use Best Parameters for Final Run ---
+    print("\n" + "="*80)
+    print("RUNNING FINAL ANALYSIS WITH BEST PARAMETERS")
+    print("="*80 + "\n")
+    final_umap_params = {**CONFIG['umap_params'], 'n_neighbors': int(best_params['n_neighbors']), 'n_components': int(best_params['n_components'])}
+    final_hdbscan_params = {**CONFIG['hdbscan_params'], 'min_cluster_size': int(best_params['min_cluster_size']), 'min_samples': int(best_params['min_samples'])}
+
+    reduced_embeddings = apply_umap(embeddings, final_umap_params)
+    cluster_labels, _ = apply_hdbscan(reduced_embeddings, final_hdbscan_params)
+
+    topics = extract_topics_tfidf(df, CONFIG["text_column"], cluster_labels, tfidf_params=CONFIG["tfidf_params"])
+    gemini_labels = generate_gemini_labels(topics)
+
+    df['cluster_id'] = cluster_labels
+    df['category_label'] = df['cluster_id'].map(gemini_labels).fillna('Uncategorized')
+
+    visualize_clusters(embeddings, cluster_labels, gemini_labels)
+
+    df.to_csv('categorized_reviews.csv', index=False)
+    print("\nResults with final categories saved to 'categorized_reviews.csv'")
+
+    save_results_to_bigquery(
+        df, CONFIG["gcp_project_id"], CONFIG["bq_dataset_id"], CONFIG["bq_categorized_table_id"]
+    )
+    
+    print("\nFinal Categorized DataFrame Head:")
+    print(df[['comments', 'category_label']].head())
+
+if __name__ == "__main__":
+    main()
